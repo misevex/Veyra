@@ -1,0 +1,9 @@
+/target/
+/target-offline/
+/.cargo-local/
+/.offline-msvc/
+/std-*.dll
+/Veyra-v*.exe
+/*.log
+/Veyra-Setup-*.exe
+/Veyra-setup-preview.exe

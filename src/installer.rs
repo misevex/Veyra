@@ -1,0 +1,47 @@
+#![cfg_attr(not(debug_assertions),windows_subsystem="windows")]
+#![cfg(windows)]
+use eframe::egui::{self,Align,Color32,FontId,RichText,Stroke};
+use std::{ffi::c_void,fs,io,os::windows::ffi::{OsStrExt,OsStringExt},path::{Path,PathBuf},ptr::{null,null_mut},sync::mpsc,thread,time::Duration};
+use windows_sys::{core::GUID,Win32::{System::Com::{CoInitializeEx,CoUninitialize,CoCreateInstance,CoTaskMemFree},UI::Shell::{SHGetKnownFolderPath,FOLDERID_Desktop,FOLDERID_Programs,FOLDERID_Startup}}};
+
+const APP:&[u8]=include_bytes!(env!("VEYRA_PAYLOAD"));
+const RUNTIME:&[u8]=include_bytes!(env!("VEYRA_RUNTIME_PAYLOAD"));
+const RUNTIME_NAME:&str=env!("VEYRA_RUNTIME_NAME");
+const VERSION:&str=env!("CARGO_PKG_VERSION");
+fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
+fn dest()->PathBuf{std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Programs").join("Veyra")}
+fn known(guid:&GUID)->Result<PathBuf,String>{unsafe{let mut p=null_mut();let hr=SHGetKnownFolderPath(guid,0,null_mut(),&mut p);if hr<0||p.is_null(){return Err(format!("Windows folder unavailable: {hr:#x}"))}let mut len=0;while *p.add(len)!=0{len+=1}let path=PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p,len)));CoTaskMemFree(p.cast());Ok(path)}}
+// IShellLinkW and IPersistFile are stable COM interfaces; only documented methods are called.
+type Object=*mut c_void;
+unsafe fn method(o:Object,index:usize)->*const c_void{*(*(o as *const *const *const c_void)).add(index)}
+unsafe fn release(o:Object){let f:unsafe extern "system" fn(Object)->u32=std::mem::transmute(method(o,2));f(o);}
+fn shortcut(link:&Path,target:&Path)->Result<(),String>{unsafe{
+    let hr=CoInitializeEx(null(),2);if hr<0{return Err(format!("COM initialization failed {hr:#x}"))}
+    let result=(||{let clsid=GUID::from_u128(0x00021401_0000_0000_c000_000000000046);let iid=GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);let mut o=null_mut();let hr=CoCreateInstance(&clsid,null_mut(),1,&iid,&mut o);if hr<0||o.is_null(){return Err(format!("Cannot create Windows shortcut {hr:#x}"))}
+        let result=(||{let set:unsafe extern "system" fn(Object,*const u16)->i32=std::mem::transmute(method(o,20));let work:unsafe extern "system" fn(Object,*const u16)->i32=std::mem::transmute(method(o,9));let desc:unsafe extern "system" fn(Object,*const u16)->i32=std::mem::transmute(method(o,7));let text:Vec<u16>="Veyra by Medlin Team".encode_utf16().chain(Some(0)).collect();if set(o,wide(target).as_ptr())<0||work(o,wide(target.parent().unwrap()).as_ptr())<0||desc(o,text.as_ptr())<0{return Err("Could not configure shortcut".into())}
+            let query:unsafe extern "system" fn(Object,*const GUID,*mut Object)->i32=std::mem::transmute(method(o,0));let persist_iid=GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);let mut p=null_mut();if query(o,&persist_iid,&mut p)<0||p.is_null(){return Err("Shortcut save interface unavailable".into())} let save:unsafe extern "system" fn(Object,*const u16,i32)->i32=std::mem::transmute(method(p,6));let hr=save(p,wide(link).as_ptr(),1);release(p);if hr<0{Err(format!("Could not save {} ({hr:#x})",link.display()))}else{Ok(())}})();release(o);result})();CoUninitialize();result
+}}
+fn atomic_replace(path:&Path,bytes:&[u8])->Result<(),String>{let tmp=path.with_extension(format!("new-{}",std::process::id()));fs::write(&tmp,bytes).map_err(|e|e.to_string())?;for _ in 0..25{match fs::rename(&tmp,path){Ok(())=>return Ok(()),Err(e) if matches!(e.kind(),io::ErrorKind::PermissionDenied|io::ErrorKind::WouldBlock)=>thread::sleep(Duration::from_millis(400)),Err(e)=>{let _=fs::remove_file(&tmp);return Err(e.to_string())}}}let _=fs::remove_file(tmp);Err("Veyra is still running. Exit & restore from the system tray and try again.".into())}
+fn install(desktop:bool,startup:bool)->Result<PathBuf,String>{let dir=dest();fs::create_dir_all(&dir).map_err(|e|e.to_string())?;let exe=dir.join("Veyra.exe");if !RUNTIME.is_empty(){atomic_replace(&dir.join(RUNTIME_NAME),RUNTIME)?;}atomic_replace(&exe,APP)?;
+    let programs=known(&FOLDERID_Programs)?.join("Veyra.lnk");shortcut(&programs,&exe)?;
+    for (enabled,id) in [(desktop,&FOLDERID_Desktop),(startup,&FOLDERID_Startup)]{let link=known(id)?.join("Veyra.lnk");if enabled{shortcut(&link,&exe)?;}else if link.exists(){fs::remove_file(&link).map_err(|e|e.to_string())?;}}
+    Ok(exe)
+}
+
+struct Setup{desktop:bool,startup:bool,busy:bool,done:Option<PathBuf>,error:Option<String>,rx:Option<mpsc::Receiver<Result<PathBuf,String>>>,logo:Option<egui::TextureHandle>}
+impl Setup{fn new(cc:&eframe::CreationContext<'_>)->Self{let mut style=(*cc.egui_ctx.style()).clone();style.visuals=egui::Visuals::dark();style.spacing.item_spacing=egui::vec2(10.,12.);style.visuals.widgets.inactive.bg_fill=Color32::from_gray(37);style.visuals.widgets.hovered.bg_fill=Color32::from_gray(64);style.visuals.selection.bg_fill=Color32::from_gray(85);cc.egui_ctx.set_style(style);let logo=image::load_from_memory(include_bytes!("../assets/Veyra-Mono.png")).ok().map(|i|{let i=i.to_rgba8();cc.egui_ctx.load_texture("logo",egui::ColorImage::from_rgba_unmultiplied([i.width() as usize,i.height() as usize],i.as_raw()),egui::TextureOptions::LINEAR)});let installed=dest().join("Veyra.exe").exists();let has=|id|known(id).ok().is_some_and(|p|p.join("Veyra.lnk").exists());Self{desktop:!installed||has(&FOLDERID_Desktop),startup:!installed||has(&FOLDERID_Startup),busy:false,done:None,error:None,rx:None,logo}}}
+fn text(s:impl Into<String>,size:f32,bright:bool)->RichText{RichText::new(s).font(FontId::proportional(size)).color(if bright{Color32::from_gray(240)}else{Color32::from_gray(150)})}
+fn action(ui:&mut egui::Ui,s:&str,primary:bool)->bool{ui.add_sized([145.,42.],egui::Button::new(RichText::new(s).size(15.).strong().color(if primary{Color32::BLACK}else{Color32::WHITE})).fill(if primary{Color32::from_gray(239)}else{Color32::from_gray(40)}).corner_radius(20)).clicked()}
+impl eframe::App for Setup{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){if let Some(rx)=&self.rx{if let Ok(result)=rx.try_recv(){self.busy=false;self.rx=None;match result{Ok(p)=>self.done=Some(p),Err(e)=>self.error=Some(e)}}}
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_gray(13)).inner_margin(egui::Margin::same(18))).show(ctx,|ui|{
+        ui.horizontal(|ui|{ui.label(text("Veyra Setup",14.,true).strong());ui.with_layout(egui::Layout::right_to_left(Align::Center),|ui|{if ui.add_enabled(!self.busy,egui::Button::new("×").frame(false)).clicked(){ctx.send_viewport_cmd(egui::ViewportCommand::Close)}})});
+        let r=ui.available_rect_before_wrap();let paint=ui.painter();for i in 0..32{let z=i as f32/31.;let pts=(0..=72).map(|j|{let x=j as f32/72.;egui::pos2(r.left()+r.width()*x,r.top()+r.height()*(0.34+z*0.45+0.1*(x*6.0+z*4.0).sin()))}).collect::<Vec<_>>();paint.add(egui::Shape::line(pts,Stroke::new(1.,Color32::from_white_alpha(10))));}
+        ui.add_space(10.);egui::Frame::new().fill(Color32::from_gray(24)).stroke(Stroke::new(1.,Color32::from_gray(53))).corner_radius(20).inner_margin(egui::Margin::same(27)).show(ui,|ui|{
+            ui.set_min_width(ui.available_width());ui.horizontal(|ui|{if let Some(logo)=&self.logo{ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(45.,45.)));}ui.vertical(|ui|{ui.label(text("Veyra",29.,true).strong());ui.label(text(format!("Version {VERSION}   ·   By Medlin Team"),12.,false));});});ui.add_space(12.);
+            if let Some(exe)=self.done.clone(){ui.label(text("You're all set.",29.,true).strong());ui.label(text("Veyra is installed and ready to bring your desktop to life.",14.,false));ui.add_space(12.);ui.horizontal(|ui|{if action(ui,"Launch Veyra",true){match std::process::Command::new(&exe).spawn(){Ok(_)=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),Err(e)=>self.error=Some(e.to_string())}}if action(ui,"Finish",false){ctx.send_viewport_cmd(egui::ViewportCommand::Close)}});}
+            else {ui.label(text("Your desktop. In motion.",28.,true).strong());ui.label(text("Install Veyra and make your desktop your own.",14.,false));ui.add_space(4.);ui.add_enabled_ui(!self.busy,|ui|{ui.checkbox(&mut self.desktop,text("Create desktop icon",15.,true));ui.checkbox(&mut self.startup,text("Start with Windows",15.,true));});ui.label(text(format!("Install location: {}",dest().display()),11.,false));ui.add_space(7.);if self.busy{ui.add(egui::ProgressBar::new(0.65).animate(true).text("Installing Veyra…"));}else{ui.horizontal(|ui|{if action(ui,"Install Veyra",true){self.busy=true;self.error=None;let(d,s)=(self.desktop,self.startup);let(tx,rx)=mpsc::channel();self.rx=Some(rx);let c=ctx.clone();thread::spawn(move||{let _=tx.send(install(d,s));c.request_repaint();});}if action(ui,"Cancel",false){ctx.send_viewport_cmd(egui::ViewportCommand::Close);}});}}
+            if let Some(e)=&self.error{ui.label(text(e,12.,true));}
+        });ui.add_space(8.);ui.label(text("MEDLIN TEAM  /  DESKTOP EXPERIENCE",10.,false));
+    });if self.busy{ctx.request_repaint_after(Duration::from_millis(100));}}
+}
+fn main()->eframe::Result<()>{let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_title("Veyra Setup").with_inner_size([660.,510.]).with_min_inner_size([660.,510.]).with_resizable(false),centered:true,renderer:eframe::Renderer::Glow,..Default::default()};eframe::run_native("Veyra Setup",options,Box::new(|cc|Ok(Box::new(Setup::new(cc)))))}
