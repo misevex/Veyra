@@ -1,0 +1,52 @@
+name: Build and publish Veyra
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
+    tags: ['v*']
+permissions:
+  contents: write
+concurrency:
+  group: veyra-release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import initial source tree
+        shell: pwsh
+        run: |
+          if (!(Test-Path Cargo.toml)) {
+            if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Initial import requires main' }
+            Expand-Archive -LiteralPath Veyra-source-1.0.0.zip -DestinationPath . -Force
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- Cargo.toml Cargo.lock build.rs build.ps1 build-offline.ps1 README.md .gitignore src assets docs tools
+            git commit -m 'Import Veyra 1.0.0 Rust source and screenshots'
+            if ($LASTEXITCODE -ne 0) { throw 'Source import commit failed' }
+            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { throw 'Source import push failed' }
+          }
+      - name: Test and build standalone installer
+        shell: pwsh
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          cargo test --locked --bin veyra
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+          .\build.ps1 -Setup
+      - name: Publish stable release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+          if (!$version) { throw 'Invalid release version' }
+          $tag = "v$version"
+          if ($env:GITHUB_REF -like 'refs/tags/*' -and $env:GITHUB_REF_NAME -ne $tag) { throw 'Tag must match Cargo version' }
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host 'Release already exists'; exit 0 }
+          $sha = git rev-parse HEAD
+          gh release create $tag "Veyra-Setup-$version.exe" --target $sha --title "Veyra $version" --notes 'Native Windows wallpaper manager by Medlin Team. Includes live wallpapers, multi-monitor support, system tray, welcome setup, and GitHub update notifications.'
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
